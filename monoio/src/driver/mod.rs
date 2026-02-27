@@ -329,6 +329,16 @@ impl From<self::legacy::UnparkHandle> for UnparkHandle {
     }
 }
 
+#[cfg(all(feature = "sync", target_os = "linux", feature = "iouring", feature = "legacy"))]
+impl From<self::uring::IoUringUnpark> for UnparkHandle {
+    fn from(inner: self::uring::IoUringUnpark) -> Self {
+        match inner {
+            self::uring::IoUringUnpark::Uring(h) => Self::Uring(h),
+            self::uring::IoUringUnpark::Legacy(h) => Self::Legacy(h),
+        }
+    }
+}
+
 #[cfg(feature = "sync")]
 impl UnparkHandle {
     #[allow(unused)]

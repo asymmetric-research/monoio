@@ -117,9 +117,24 @@ impl Buildable for IoUringDriver {
 
         BUILD_THREAD_ID.set(&thread_id, || {
             let driver = match this.entries {
-                Some(entries) => IoUringDriver::new_with_entries(&this.urb, entries)?,
-                None => IoUringDriver::new(&this.urb)?,
+                Some(entries) => IoUringDriver::new_with_entries(&this.urb, entries),
+                None => IoUringDriver::new(&this.urb),
             };
+
+            // When legacy feature is enabled, fall back to legacy driver if
+            // io_uring initialisation fails (e.g. inside Docker without
+            // io_uring syscalls allowed).
+            #[cfg(feature = "legacy")]
+            let driver: io::Result<IoUringDriver> = driver.or_else(|_uring_err| {
+                info!("io_uring init failed, falling back to legacy driver");
+                let legacy = match this.entries {
+                    Some(entries) => LegacyDriver::new_with_entries(entries)?,
+                    None => LegacyDriver::new()?,
+                };
+                Ok(IoUringDriver::from_legacy(legacy))
+            });
+
+            let driver = driver?;
             #[cfg(feature = "sync")]
             let context = crate::runtime::Context::new(blocking_handle);
             #[cfg(not(feature = "sync"))]

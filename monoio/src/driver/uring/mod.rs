@@ -36,7 +36,30 @@ pub(crate) const POLLER_USERDATA: u64 = u64::MAX - 3;
 
 pub(crate) const MIN_REVERSED_USERDATA: u64 = u64::MAX - 3;
 
+// =============================================================================
+// IoUringDriver definition: enum when legacy fallback is available, struct
+// otherwise.
+// =============================================================================
+
+/// Driver with uring (with optional legacy fallback when the `legacy` feature
+/// is enabled).
+#[cfg(feature = "legacy")]
+pub enum IoUringDriver {
+    /// Real io_uring backed driver.
+    Uring {
+        inner: Rc<UnsafeCell<UringInner>>,
+        timespec: *mut Timespec,
+        #[cfg(feature = "sync")]
+        eventfd_read_dst: *mut u8,
+        #[cfg(feature = "sync")]
+        thread_id: usize,
+    },
+    /// Fallback to legacy (epoll/mio) driver when io_uring is not available.
+    Legacy(super::legacy::LegacyDriver),
+}
+
 /// Driver with uring.
+#[cfg(not(feature = "legacy"))]
 pub struct IoUringDriver {
     inner: Rc<UnsafeCell<UringInner>>,
 
@@ -86,6 +109,26 @@ struct Ops {
     slab: Slab<Lifecycle>,
 }
 
+// =============================================================================
+// Constructors – the uring-specific constructors always produce the Uring
+// variant (or the plain struct when legacy is disabled).
+// =============================================================================
+
+/// Helper macro to build the uring variant / struct from the same field set.
+#[cfg(not(feature = "legacy"))]
+macro_rules! make_uring {
+    ($($field:ident),+ $(,)?) => {
+        IoUringDriver { $($field),+ }
+    };
+}
+
+#[cfg(feature = "legacy")]
+macro_rules! make_uring {
+    ($($field:ident),+ $(,)?) => {
+        IoUringDriver::Uring { $($field),+ }
+    };
+}
+
 impl IoUringDriver {
     const DEFAULT_ENTRIES: u32 = 1024;
 
@@ -110,10 +153,8 @@ impl IoUringDriver {
             uring,
         }));
 
-        Ok(IoUringDriver {
-            inner,
-            timespec: Box::leak(Box::new(Timespec::new())) as *mut Timespec,
-        })
+        let timespec = Box::leak(Box::new(Timespec::new())) as *mut Timespec;
+        Ok(make_uring!(inner, timespec))
     }
 
     #[cfg(feature = "sync")]
@@ -148,12 +189,9 @@ impl IoUringDriver {
         }));
 
         let thread_id = crate::builder::BUILD_THREAD_ID.with(|id| *id);
-        let driver = IoUringDriver {
-            inner,
-            timespec: Box::leak(Box::new(Timespec::new())) as *mut Timespec,
-            eventfd_read_dst: Box::leak(Box::new([0_u8; 8])) as *mut u8,
-            thread_id,
-        };
+        let timespec = Box::leak(Box::new(Timespec::new())) as *mut Timespec;
+        let eventfd_read_dst = Box::leak(Box::new([0_u8; 8])) as *mut u8;
+        let driver = make_uring!(inner, timespec, eventfd_read_dst, thread_id);
 
         // Register unpark handle
         super::thread::register_unpark_handle(thread_id, driver.unpark().into());
@@ -161,10 +199,42 @@ impl IoUringDriver {
         Ok(driver)
     }
 
+    /// Construct from a LegacyDriver (only available with `legacy` feature).
+    #[cfg(feature = "legacy")]
+    pub(crate) fn from_legacy(legacy: super::legacy::LegacyDriver) -> Self {
+        IoUringDriver::Legacy(legacy)
+    }
+}
+
+// =============================================================================
+// Private helpers – only meaningful for the Uring variant.  When the legacy
+// feature is enabled we match on self; otherwise these are plain field accesses.
+// =============================================================================
+
+/// Helper macro to access the uring fields.  Panics if called on the Legacy
+/// variant (should never happen since call-sites are gated).
+#[cfg(feature = "legacy")]
+macro_rules! uring_fields {
+    ($self:expr => $($field:ident),+ $(,)?) => {
+        match $self {
+            IoUringDriver::Uring { $($field),+, .. } => ($($field),+),
+            IoUringDriver::Legacy(_) => unreachable!("called uring helper on legacy variant"),
+        }
+    };
+}
+
+#[cfg(not(feature = "legacy"))]
+macro_rules! uring_fields {
+    ($self:expr => $($field:ident),+ $(,)?) => {
+        ($(&$self.$field),+)
+    };
+}
+
+impl IoUringDriver {
     #[allow(unused)]
     fn num_operations(&self) -> usize {
-        let inner = self.inner.get();
-        unsafe { (*inner).ops.slab.len() }
+        let inner = uring_fields!(self => inner);
+        unsafe { (*inner.get()).ops.slab.len() }
     }
 
     // Flush to make enough space
@@ -179,8 +249,12 @@ impl IoUringDriver {
     }
 
     #[cfg(feature = "sync")]
-    fn install_eventfd(&self, inner: &mut UringInner, fd: RawFd) {
-        let entry = opcode::Read::new(io_uring::types::Fd(fd), self.eventfd_read_dst, 8)
+    fn install_eventfd_impl(
+        eventfd_read_dst: *mut u8,
+        inner: &mut UringInner,
+        fd: RawFd,
+    ) {
+        let entry = opcode::Read::new(io_uring::types::Fd(fd), eventfd_read_dst, 8)
             .build()
             .user_data(EVENTFD_USERDATA);
 
@@ -190,7 +264,7 @@ impl IoUringDriver {
     }
 
     #[cfg(feature = "poll-io")]
-    fn install_poller(&self, inner: &mut UringInner, fd: RawFd) {
+    fn install_poller_impl(inner: &mut UringInner, fd: RawFd) {
         let entry = opcode::PollAdd::new(io_uring::types::Fd(fd), libc::POLLIN as _)
             .build()
             .user_data(POLLER_USERDATA);
@@ -200,12 +274,16 @@ impl IoUringDriver {
         inner.poller_installed = true;
     }
 
-    fn install_timeout(&self, inner: &mut UringInner, duration: Duration) {
-        let timespec = timespec(duration);
+    fn install_timeout_impl(
+        timespec_ptr: *mut Timespec,
+        inner: &mut UringInner,
+        duration: Duration,
+    ) {
+        let ts = timespec(duration);
         unsafe {
-            std::ptr::replace(self.timespec, timespec);
+            std::ptr::replace(timespec_ptr, ts);
         }
-        let entry = opcode::Timeout::new(self.timespec as *const Timespec)
+        let entry = opcode::Timeout::new(timespec_ptr as *const Timespec)
             .build()
             .user_data(TIMEOUT_USERDATA);
 
@@ -213,8 +291,51 @@ impl IoUringDriver {
         let _ = unsafe { sq.push(&entry) };
     }
 
+    #[cfg(feature = "legacy")]
     fn inner_park(&self, timeout: Option<Duration>) -> io::Result<()> {
-        let inner = unsafe { &mut *self.inner.get() };
+        match self {
+            IoUringDriver::Uring {
+                inner,
+                timespec,
+                #[cfg(feature = "sync")]
+                eventfd_read_dst,
+                ..
+            } => Self::inner_park_uring(
+                inner,
+                *timespec,
+                #[cfg(feature = "sync")]
+                *eventfd_read_dst,
+                timeout,
+            ),
+            IoUringDriver::Legacy(l) => {
+                if let Some(dur) = timeout {
+                    l.park_timeout(dur)
+                } else {
+                    l.park()
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "legacy"))]
+    fn inner_park(&self, timeout: Option<Duration>) -> io::Result<()> {
+        Self::inner_park_uring(
+            &self.inner,
+            self.timespec,
+            #[cfg(feature = "sync")]
+            self.eventfd_read_dst,
+            timeout,
+        )
+    }
+
+    fn inner_park_uring(
+        inner_rc: &Rc<UnsafeCell<UringInner>>,
+        timespec_ptr: *mut Timespec,
+        #[cfg(feature = "sync")]
+        eventfd_read_dst: *mut u8,
+        timeout: Option<Duration>,
+    ) -> io::Result<()> {
+        let inner = unsafe { &mut *inner_rc.get() };
 
         #[allow(unused_mut)]
         let mut need_wait = true;
@@ -265,13 +386,13 @@ impl IoUringDriver {
             // 2.1 install poller
             #[cfg(feature = "poll-io")]
             if !inner.poller_installed {
-                self.install_poller(inner, inner.poll.as_raw_fd());
+                Self::install_poller_impl(inner, inner.poll.as_raw_fd());
             }
 
             // 2.2 install eventfd and timeout
             #[cfg(feature = "sync")]
             if !inner.eventfd_installed {
-                self.install_eventfd(inner, inner.shared_waker.as_raw_fd());
+                Self::install_eventfd_impl(eventfd_read_dst, inner, inner.shared_waker.as_raw_fd());
             }
 
             // 2.3 install timeout and submit_and_wait with timeout
@@ -280,7 +401,7 @@ impl IoUringDriver {
                     // Submit and Wait with timeout in an TimeoutOp way.
                     // Better compatibility(5.4+).
                     false => {
-                        self.install_timeout(inner, duration);
+                        Self::install_timeout_impl(timespec_ptr, inner, duration);
                         inner.uring.submit_and_wait(1)?;
                     }
                     // Submit and Wait with enter args.
@@ -340,6 +461,59 @@ impl IoUringDriver {
     }
 }
 
+// =============================================================================
+// Driver trait
+// =============================================================================
+
+#[cfg(feature = "legacy")]
+impl Driver for IoUringDriver {
+    fn with<R>(&self, f: impl FnOnce() -> R) -> R {
+        match self {
+            IoUringDriver::Uring { inner, .. } => {
+                let i = Inner::Uring(inner.clone());
+                CURRENT.set(&i, f)
+            }
+            IoUringDriver::Legacy(l) => l.with(f),
+        }
+    }
+
+    fn submit(&self) -> io::Result<()> {
+        match self {
+            IoUringDriver::Uring { inner, .. } => {
+                let i = unsafe { &mut *inner.get() };
+                i.submit()?;
+                i.tick()?;
+                Ok(())
+            }
+            IoUringDriver::Legacy(l) => l.submit(),
+        }
+    }
+
+    fn park(&self) -> io::Result<()> {
+        self.inner_park(None)
+    }
+
+    fn park_timeout(&self, duration: Duration) -> io::Result<()> {
+        self.inner_park(Some(duration))
+    }
+
+    #[cfg(feature = "sync")]
+    type Unpark = IoUringUnpark;
+
+    #[cfg(feature = "sync")]
+    fn unpark(&self) -> Self::Unpark {
+        match self {
+            IoUringDriver::Uring { inner, .. } => {
+                IoUringUnpark::Uring(UringInner::unpark(inner))
+            }
+            IoUringDriver::Legacy(l) => {
+                IoUringUnpark::Legacy(l.unpark())
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "legacy"))]
 impl Driver for IoUringDriver {
     /// Enter the driver context. This enables using uring types.
     fn with<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -371,6 +545,110 @@ impl Driver for IoUringDriver {
         UringInner::unpark(&self.inner)
     }
 }
+
+// =============================================================================
+// Unified Unpark handle for the enum variant
+// =============================================================================
+
+#[cfg(all(feature = "sync", feature = "legacy"))]
+#[derive(Clone)]
+pub enum IoUringUnpark {
+    Uring(waker::UnparkHandle),
+    Legacy(super::legacy::UnparkHandle),
+}
+
+#[cfg(all(feature = "sync", feature = "legacy"))]
+impl crate::driver::unpark::Unpark for IoUringUnpark {
+    fn unpark(&self) -> io::Result<()> {
+        match self {
+            IoUringUnpark::Uring(h) => h.unpark(),
+            IoUringUnpark::Legacy(h) => h.unpark(),
+        }
+    }
+}
+
+// =============================================================================
+// AsRawFd / Drop
+// =============================================================================
+
+#[cfg(feature = "legacy")]
+impl AsRawFd for IoUringDriver {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            IoUringDriver::Uring { inner, .. } => unsafe { (*inner.get()).uring.as_raw_fd() },
+            IoUringDriver::Legacy(_) => {
+                panic!("as_raw_fd not supported on legacy fallback driver")
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "legacy"))]
+impl AsRawFd for IoUringDriver {
+    fn as_raw_fd(&self) -> RawFd {
+        unsafe { (*self.inner.get()).uring.as_raw_fd() }
+    }
+}
+
+#[cfg(feature = "legacy")]
+impl Drop for IoUringDriver {
+    fn drop(&mut self) {
+        match self {
+            IoUringDriver::Uring {
+                timespec,
+                #[cfg(feature = "sync")]
+                eventfd_read_dst,
+                #[cfg(feature = "sync")]
+                thread_id,
+                ..
+            } => {
+                trace!("MONOIO DEBUG[IoUringDriver]: drop (uring variant)");
+                unsafe { std::ptr::drop_in_place(*timespec) };
+                #[cfg(feature = "sync")]
+                unsafe {
+                    std::ptr::drop_in_place(*eventfd_read_dst)
+                };
+                #[cfg(feature = "sync")]
+                {
+                    use crate::driver::thread::{
+                        unregister_unpark_handle, unregister_waker_sender,
+                    };
+                    unregister_unpark_handle(*thread_id);
+                    unregister_waker_sender(*thread_id);
+                }
+            }
+            // LegacyDriver has its own Drop impl – nothing extra to do.
+            IoUringDriver::Legacy(_) => {}
+        }
+    }
+}
+
+#[cfg(not(feature = "legacy"))]
+impl Drop for IoUringDriver {
+    fn drop(&mut self) {
+        trace!("MONOIO DEBUG[IoUringDriver]: drop");
+
+        // Dealloc leaked memory
+        unsafe { std::ptr::drop_in_place(self.timespec) };
+
+        #[cfg(feature = "sync")]
+        unsafe {
+            std::ptr::drop_in_place(self.eventfd_read_dst)
+        };
+
+        // Deregister thread id
+        #[cfg(feature = "sync")]
+        {
+            use crate::driver::thread::{unregister_unpark_handle, unregister_waker_sender};
+            unregister_unpark_handle(self.thread_id);
+            unregister_waker_sender(self.thread_id);
+        }
+    }
+}
+
+// =============================================================================
+// UringInner (unchanged)
+// =============================================================================
 
 impl UringInner {
     fn tick(&mut self) -> io::Result<()> {
@@ -407,10 +685,6 @@ impl UringInner {
                 Err(ref e)
                     if matches!(e.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EBUSY)) =>
                 {
-                    // This error is constructed with io::Error::last_os_error():
-                    // https://github.com/tokio-rs/io-uring/blob/01c83bbce965d4aaf93ebfaa08c3aa8b7b0f5335/src/sys/mod.rs#L32
-                    // So we can use https://doc.rust-lang.org/nightly/std/io/struct.Error.html#method.raw_os_error
-                    // to get the raw error code.
                     self.tick()?;
                 }
                 e => return e.map(|_| ()),
@@ -455,15 +729,6 @@ impl UringInner {
             }
         }
 
-        // Submit the new operation. At this point, the operation has been
-        // pushed onto the queue and the tail pointer has been updated, so
-        // the submission entry is visible to the kernel. If there is an
-        // error here (probably EAGAIN), we still return the operation. A
-        // future `io_uring_enter` will fully submit the event.
-
-        // CHIHAI: We are not going to do syscall now. If we are waiting
-        // for IO, we will submit on `park`.
-        // let _ = inner.submit();
         Ok(op)
     }
 
@@ -487,8 +752,6 @@ impl UringInner {
         let (direction, index) = match data.legacy_interest() {
             Some(x) => x,
             None => {
-                // if there is no index provided, it means the action does not rely on fd
-                // readiness. do syscall right now.
                 return Poll::Ready(CompletionMeta {
                     result: OpAble::legacy_call(data),
                     flags: 0,
@@ -496,7 +759,6 @@ impl UringInner {
             }
         };
 
-        // wait io ready and do syscall
         inner
             .poll
             .poll_syscall(cx, index, direction, || OpAble::legacy_call(data))
@@ -637,34 +899,6 @@ impl UringInner {
     ) -> io::Result<()> {
         let inner = unsafe { &mut *this.get() };
         inner.uring.submitter().unregister_buf_ring(bgid)
-    }
-}
-
-impl AsRawFd for IoUringDriver {
-    fn as_raw_fd(&self) -> RawFd {
-        unsafe { (*self.inner.get()).uring.as_raw_fd() }
-    }
-}
-
-impl Drop for IoUringDriver {
-    fn drop(&mut self) {
-        trace!("MONOIO DEBUG[IoUringDriver]: drop");
-
-        // Dealloc leaked memory
-        unsafe { std::ptr::drop_in_place(self.timespec) };
-
-        #[cfg(feature = "sync")]
-        unsafe {
-            std::ptr::drop_in_place(self.eventfd_read_dst)
-        };
-
-        // Deregister thread id
-        #[cfg(feature = "sync")]
-        {
-            use crate::driver::thread::{unregister_unpark_handle, unregister_waker_sender};
-            unregister_unpark_handle(self.thread_id);
-            unregister_waker_sender(self.thread_id);
-        }
     }
 }
 
